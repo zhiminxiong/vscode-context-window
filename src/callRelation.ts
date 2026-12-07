@@ -534,6 +534,39 @@ function isParentOrDeclIncomingLine(text: string, ident: string): boolean {
     return isIdentDeclLine(text, ident) || isSuperDispatchLine(text, ident);
 }
 
+/** Start of the `ident` occurrence covering `column`, else the nearest one on the line. */
+function identAtColumn(text: string, ident: string, column: number): number | undefined {
+    const re = new RegExp(`\\b${escapeRegExp(ident)}\\b`, 'g');
+    let match: RegExpExecArray | null;
+    let at: number | undefined;
+    while ((match = re.exec(text))) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (column >= start && column <= end) {
+            return start;
+        }
+        if (at === undefined || Math.abs(start - column) < Math.abs(at - column)) {
+            at = start;
+        }
+    }
+    return at;
+}
+
+const DECL_BEFORE_NAME = /\b(?:function|override|public|private|protected|internal|export|async|static|readonly|virtual)\b\*?(?:\s+[\w$.:<>\[\]?*&]+)?\s*$/;
+
+/**
+ * The occurrence at `at` is the name being declared, as in `private foo(` or
+ * `export async function foo<T>(`. A `foo(` after `=`, `{`, `}` or `;` is a
+ * call inside an initializer or body, even when the line starts with `private`.
+ */
+function isDeclNameAt(text: string, ident: string, at: number): boolean {
+    if (!/^\s*(?:<[^>]*>\s*)?\(/.test(text.slice(at + ident.length))) {
+        return false;
+    }
+    const before = text.slice(0, at);
+    return !/[=;{}]/.test(before) && DECL_BEFORE_NAME.test(before);
+}
+
 /**
  * Classify the ident nearest `column`. A line can hold both `this.foo()` and
  * `recv.foo()`; the whole line must not decide for every range on it.
@@ -543,20 +576,7 @@ function incomingUseAt(text: string, ident: string, column: number): 'drop' | 't
     if (!ident) {
         return 'drop';
     }
-    const re = new RegExp(`\\b${escapeRegExp(ident)}\\b`, 'g');
-    let match: RegExpExecArray | null;
-    let at: number | undefined;
-    while ((match = re.exec(text))) {
-        const start = match.index;
-        const end = start + match[0].length;
-        if (column >= start && column <= end) {
-            at = start;
-            break;
-        }
-        if (at === undefined || Math.abs(start - column) < Math.abs(at - column)) {
-            at = start;
-        }
-    }
+    const at = identAtColumn(text, ident, column);
     if (at === undefined) {
         if (isParentOrDeclIncomingLine(text, ident) || !new RegExp(`\\b${escapeRegExp(ident)}\\s*\\(`).test(text)) {
             return 'drop';
@@ -573,11 +593,8 @@ function incomingUseAt(text: string, ident: string, column: number): 'drop' | 't
     if (/(?:\.|->)\s*$/.test(before)) {
         return 'external';
     }
-    if (isIdentDeclLine(text, ident)) {
-        const first = new RegExp(`\\b${escapeRegExp(ident)}\\b`).exec(text);
-        if (first && first.index === at) {
-            return 'drop';
-        }
+    if (isDeclNameAt(text, ident, at)) {
+        return 'drop';
     }
     return 'this';
 }
@@ -833,7 +850,17 @@ function keepNonParentIncomingRanges(
     }
     return ranges.filter(range => {
         const line = Math.min(Math.max(0, range.start.line), lines.length - 1);
-        return !isParentOrDeclIncomingLine(lines[line] || '', ident);
+        const text = lines[line] || '';
+        const at = identAtColumn(text, ident, range.start.character);
+        // 范围上不是这个名字（别名、getter、new Foo()、JSX）时没法按列判断，仍按整行。
+        if (at === undefined) {
+            return !isParentOrDeclIncomingLine(text, ident);
+        }
+        const before = text.slice(0, at);
+        if (/(?:\bsuper|\bbase)\s*\.\s*$/.test(before) || /::\s*$/.test(before)) {
+            return false;
+        }
+        return !isDeclNameAt(text, ident, at);
     });
 }
 
