@@ -810,7 +810,11 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
             // 将编辑器配置转换为对象
             editorOptions: {
                 ...Object.assign({}, editorConfig),
-                links: false
+                links: false,
+                // Context 视图的 Monaco 跑在 webview 里。editor.experimentalGpuAcceleration
+                // 为 on 时，Monaco 0.56 会删掉正文 DOM、改画 WebGPU 画布；webview 里画布画不上时正文就是空白。
+                // 面板不跟随这个开关，固定走 DOM 渲染。
+                experimentalGpuAcceleration: 'off'
             },
             contextEditorCfg: {
                 selectionBackground: contextWindowConfig.get('selectionBackground', '#07c2db71'),

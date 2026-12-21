@@ -247,6 +247,9 @@ const fileContentCache = new Map();  // uri -> { version, content, metadata }
                             tokenColorCustomizations,
                             // 其他有效选项
                             ...otherOptions,
+                            // VS Code 的 editor.experimentalGpuAcceleration 会经 ...otherOptions 传进来。
+                            // webview 里的 Monaco 开 GPU 后正文会空白，这里固定关掉，放在展开之后以免被用户配置盖掉。
+                            experimentalGpuAcceleration: 'off',
                             // 禁用 Monaco 0.56.0 新增的 doubleClickSelectsBlock（默认 true）：
                             // 它让「左键双击紧邻括号/引号」时选中括号内部内容，属于 0.56 引入的新行为。
                             // 本插件的括号/引号选择走自有的右键双击逻辑（doubleClickSelectsBracketPair），
@@ -393,6 +396,8 @@ const fileContentCache = new Map();  // uri -> { version, content, metadata }
                         // 关闭 Monaco 0.56.0 的 doubleClickSelectsBlock（默认 true）：与 createEditorOptions 处一致，
                         // 让左键双击退回传统选词、保持与升级前行为一致，此处再兜底一次防被覆盖。
                         doubleClickSelectsBlock: false,
+                        // 同 createEditorOptions：webview 内不启用 GPU 渲染。
+                        experimentalGpuAcceleration: 'off',
                         // 同 createEditorOptions：createEditorOptions 里的值可能被 VSCode 配置里的
                         // editor.occurrencesHighlight 经 ...otherOptions 覆盖，这里按本插件的开关兜底一次
                         occurrencesHighlight: contextEditorCfg.occurrencesHighlight ? 'singleFile' : 'off',
