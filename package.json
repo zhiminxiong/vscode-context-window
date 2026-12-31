@@ -607,6 +607,8 @@
     "webpack": "webpack --mode development",
     "webpack-dev": "webpack --mode development --watch",
     "lint": "eslint . --ext .ts,.tsx",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "check:mcp": "tsc -p tsconfig.json && node scripts/checkMcpProtocol.js && node scripts/checkMcpConfig.js && node scripts/checkMcpBridge.js"
   },
   "//dependencies-note": "vscode-textmate / vscode-oniguruma 仅在 webview 端打包使用（media/textmate.bundle.js）。",
@@ -618,6 +620,7 @@
     "eslint": "^8.57.0",
     "ts-loader": "^9.5.1",
     "typescript": "^5.4.5",
+    "vitest": "^3.2.7",
     "webpack": "^5.72.0",
     "webpack-cli": "^4.9.0"
   },

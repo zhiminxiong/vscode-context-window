@@ -10,9 +10,9 @@
 import { getEffectiveTokenStyle, isLightTheme } from './editorTheme.js';
 
 // isSemantic=true 时按 VSCode 选择器匹配语义 token（类型+修饰符子集），否则按 TextMate 前缀匹配。
-export async function requestTokenStyle(token, isSemantic) {
+export async function requestTokenStyle(token, isSemantic, language) {
     try {
-        return getEffectiveTokenStyle(token, isLightTheme(), isSemantic);
+        return getEffectiveTokenStyle(token, isLightTheme(), isSemantic, language);
     } catch (e) {
         return { found: false };
     }

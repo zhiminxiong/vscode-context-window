@@ -3,6 +3,7 @@
 // Monaco 主题相关：根据 VS Code 颜色变量与上下文配置生成自定义主题
 
 import { getCssVars } from './colorUtils.js';
+import { STYLE_KEYS, SELECTOR_COLOR_TOKEN, resolveSelectorStyle, selectorColorRules } from './semanticSelector.js';
 
 // 语义 token 类型 → 默认着色（仿 VSCode Dark+/Light+）。
 // standalone Monaco 用主题 rules 的 token 字段当作 scope 匹配语义类型名，
@@ -178,11 +179,20 @@ export function selectSemanticRule(token, light) {
 // - 基础语法层 token（Monarch/TextMate scope，如 keyword.control.flow.cpp）：走最长前缀匹配，
 //   同一前缀层级取最后命中（与 Monaco trie 的「后注册覆盖」一致）。
 // 取色面板用它取初值，保证面板显示 === 编辑器实际渲染。
-export function getEffectiveTokenStyle(token, light, isSemantic) {
+export function getEffectiveTokenStyle(token, light, isSemantic, language) {
     if (isSemantic) {
+        const [type, ...modifiers] = String(token || '').split('.');
         const r = selectSemanticRule(token, light);
-        if (r) { return { found: true, foreground: r.foreground, fontStyle: r.fontStyle || '' }; }
-        return { found: false };
+        // 下划线来自 VSCode 设置或语言扩展（如 rust 的 *.mutable），不在规则表里，渲染时叠加；这里同样叠加以保持一致。
+        const sel = selectorStyleOf(type, modifiers, language);
+        if (r) {
+            const fontStyle = [r.fontStyle || '', sel?.underline ? 'underline' : ''].filter(Boolean).join(' ');
+            return { found: true, foreground: r.foreground, fontStyle };
+        }
+        // 与渲染一致：规则表没有的类型按选择器解析
+        if (!sel) { return { found: false }; }
+        const fontStyle = STYLE_KEYS.filter(k => k !== 'foreground' && sel[k]).join(' ');
+        return { found: true, foreground: sel.foreground, fontStyle };
     }
     const rules = mergeThemeRules(window.vsCodeEditorConfiguration?.customThemeRules, light);
     let t = String(token || '');
@@ -334,7 +344,8 @@ export function applyMonacoTheme(vsCodeEditorConfiguration, contextEditorCfg, li
         if (typeof val === 'string') colors[k] = val; // 仅保留有效字符串
     }
 
-    const finalThemeRules = sanitizeRuleColors(mergeThemeRules(vsCodeEditorConfiguration.customThemeRules, light));
+    const finalThemeRules = sanitizeRuleColors(mergeThemeRules(vsCodeEditorConfiguration.customThemeRules, light))
+        .concat(selectorColorRules(vsCodeEditorConfiguration.themeSemanticSelectorStyles));
 
 
     monaco.editor.defineTheme('custom-vs', {
@@ -345,6 +356,11 @@ export function applyMonacoTheme(vsCodeEditorConfiguration, contextEditorCfg, li
         rules: finalThemeRules,
         colors
     });
+}
+
+// 按 VSCode 选择器解析某语义 token 的样式（规则由扩展端下发，匹配逻辑见 semanticSelector.js）。
+function selectorStyleOf(type, modifiers, language) {
+    return resolveSelectorStyle(window.vsCodeEditorConfiguration?.themeSemanticSelectorStyles, type, modifiers, language);
 }
 
 // 让「语义着色渲染」也走 VSCode 选择器匹配（Monaco standalone 默认是 TextMate 前缀匹配，
@@ -372,17 +388,23 @@ export function installSemanticRenderMatch(editor) {
             try {
                 const token = [type].concat(modifiers || []).join('.');
                 const best = selectSemanticRule(token, isLightTheme());
+                const selectorStyle = selectorStyleOf(type, modifiers || [], modelLanguage);
                 if (best && typeof best.token === 'string') {
                     const bestMods = best.token.split('.').slice(1);
                     // 用匹配规则的修饰符回灌：原始内部会拼成 best.token 再走 trie，
                     // 取到该规则编译后的颜色索引/字体样式。
-                    return original.call(this, type, bestMods, modelLanguage);
+                    const style = original.call(this, type, bestMods, modelLanguage);
+                    return selectorStyle?.underline ? { ...style, underline: true } : style;
                 }
-                // 没有任何匹配的语义配色规则（如 modifier/label 等我们未映射的语义类型）：
-                // 返回 undefined → Monaco 标记 NO_STYLING → 该语义 token 不发出，
-                // 从而让底层 TextMate 着色透出（对齐 VSCode：override 由 storage.modifier 上色，而非被语义层盖成默认色）。
-                // 注意：原始实现对未命中类型会返回「默认前景色」从而强行覆盖底色，导致显示为黑色——这正是要修正的点。
-                return undefined;
+                // 规则表里没有的类型（多为扩展自定义，如 rust 的 selfKeyword、arithmetic）：按选择器解析。
+                // 只返回有定义的字段，其余由底层 TextMate 着色透出；完全没有定义时返回 undefined →
+                // Monaco 标记 NO_STYLING，该语义 token 不发出。
+                // 注意：原始实现对未命中类型会返回「默认前景色」从而强行覆盖底色，导致显示为黑色，故不能直接用。
+                if (!selectorStyle) { return undefined; }
+                const { foreground, ...bits } = selectorStyle;
+                return foreground
+                    ? { ...bits, foreground: original.call(this, SELECTOR_COLOR_TOKEN, [foreground], modelLanguage).foreground }
+                    : bits;
             } catch (_) {
                 // 异常兜底：维持原始行为，避免取色完全失效
                 return original.call(this, type, modifiers, modelLanguage);

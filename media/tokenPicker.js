@@ -1,6 +1,7 @@
 //@ts-check
 
 // Token style picker (color + bold + italic). Only OK applies; anything else closes without saving.
+// Underline comes from VS Code settings or the language extension, so it is shown read-only and never saved.
 
 let lastPickColorPosition = null;
 
@@ -47,7 +48,8 @@ export async function pickTokenStyle(options = {
     const fallbackColor = normalizeHex(domColor) || '#808080';
     const style = {
         bold: options.fontStyle?.includes('bold') || false,
-        italic: options.fontStyle?.includes('italic') || false
+        italic: options.fontStyle?.includes('italic') || false,
+        underline: options.fontStyle?.includes('underline') || false
     };
     const tokenText = options.displayToken || options.token || '';
     const SOURCE_LABELS = {
@@ -194,6 +196,29 @@ export async function pickTokenStyle(options = {
             italicOption.appendChild(italicCheckbox);
             italicOption.appendChild(italicLabel);
 
+            // 下划线只读展示：来自 editor.semanticTokenColorCustomizations 或语言扩展（如 rust 的 *.mutable），
+            // 面板不改它，也不会写进保存的规则。仅在该 token 当前带下划线时出现。
+            let underlineOption = null;
+            if (style.underline) {
+                const underlineCheckbox = document.createElement('input');
+                underlineCheckbox.type = 'checkbox';
+                underlineCheckbox.checked = true;
+                underlineCheckbox.disabled = true;
+                underlineCheckbox.style.margin = '0';
+                const underlineLabel = document.createElement('label');
+                underlineLabel.textContent = 'Underline';
+                underlineLabel.style.color = 'var(--vscode-editor-foreground)';
+                underlineOption = document.createElement('div');
+                underlineOption.style.display = 'flex';
+                underlineOption.style.alignItems = 'center';
+                underlineOption.style.gap = '5px';
+                underlineOption.style.height = '15px';
+                underlineOption.style.opacity = '0.7';
+                underlineOption.title = 'Set by VS Code or the language extension; change it in editor.semanticTokenColorCustomizations.';
+                underlineOption.appendChild(underlineCheckbox);
+                underlineOption.appendChild(underlineLabel);
+            }
+
             const sourceBadge = document.createElement('span');
             sourceBadge.textContent = SOURCE_LABELS[options.source] || '';
             sourceBadge.title = 'Active token source';
@@ -212,6 +237,9 @@ export async function pickTokenStyle(options = {
             styleContainer.appendChild(noColorButton);
             styleContainer.appendChild(boldOption);
             styleContainer.appendChild(italicOption);
+            if (underlineOption) {
+                styleContainer.appendChild(underlineOption);
+            }
             if (sourceBadge.textContent) {
                 styleContainer.appendChild(sourceBadge);
             }
@@ -236,6 +264,7 @@ export async function pickTokenStyle(options = {
                 wordEl.style.color = shown;
                 wordEl.style.fontWeight = boldCheckbox.checked ? '700' : '400';
                 wordEl.style.fontStyle = italicCheckbox.checked ? 'italic' : 'normal';
+                wordEl.style.textDecoration = style.underline ? 'underline' : 'none';
             };
 
             const currentResult = () => ({

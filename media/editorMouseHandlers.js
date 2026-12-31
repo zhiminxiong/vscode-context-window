@@ -633,7 +633,7 @@ export function setupEditorMouseHandlers(ctx) {
                     ? [tokenInfo.token].concat(tokenInfo.modifiers).join('.')
                     : tokenInfo.token;
                 // 语义 token：按 VSCode 选择器匹配（类型 + 修饰符子集）
-                style = await requestTokenStyle(token, true);
+                style = await requestTokenStyle(token, true, model.getLanguageId());
             } else {
                 // 基础语法层 token：TextMate 前缀匹配。
                 style = await requestTokenStyle(tokenInfo.token, false);

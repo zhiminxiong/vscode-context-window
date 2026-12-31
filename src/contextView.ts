@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { lockPanelGroup, showPanelInNewWindow } from './auxiliaryWindow';
 import { Renderer, FileContentInfo, statFile, stampsEqual } from './renderer';
-import { resolveSemanticRules, resolveRawTokenColors } from './themeColorResolver';
+import { resolveSemanticRules, resolveRawTokenColors, resolveSemanticSelectorStyles, SemanticSelectorStyles } from './themeColorResolver';
 import { getGrammarMaps, getGrammarContent, getLanguageConfiguration } from './grammarRegistry';
 import { blameLine, blameLineDiff, openBlameDiff } from './lineBlame';
 import { debugLog, loggingEnabled } from './log';
@@ -140,6 +140,10 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
     private _semanticDelays: number[] = [];
     private static readonly SEMANTIC_MIN_DELAY = 300;
     private static readonly SEMANTIC_MAX_DELAY = 2000;
+    // 取不到语义 token 时的重试间隔（ms）。语言服务（rust-analyzer 等）在窗口重载后才注册 provider，
+    // 面板内容往往先于它渲染；主编辑器靠 provider 的变更事件刷新，这里没有该事件，只能隔一阵再取。
+    // 首次请求另计（约 0.3s），加上这些间隔总计约 1 分钟。
+    private static readonly SEMANTIC_RETRY_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
 
     setImplementationLister(lister: NonNullable<ContextWindowProvider['_listImplementationsAt']>): void {
         this._listImplementationsAt = lister;
@@ -156,23 +160,18 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
         }
         // 监听主题变化：除主题名外，同步下发新主题解析出的语义配色，使 Monaco 实时跟随 VSCode 配色
         this._themeListener = vscode.window.onDidChangeActiveColorTheme(theme => {
-            this.postMessageToWebview({
-                    type: 'updateTheme',
-                    theme: this._getVSCodeTheme(theme),
-                    themeSemanticRules: resolveSemanticRules(this._resolveLanguageId()),
-                    // 方案 B：主题切换时同步刷新「全部 textmate scope → 颜色」，使基础语法层实时跟随主题
-                    themeTextmateRules: this._isTextmateEnabled() ? resolveRawTokenColors() : undefined
-                });
+            this.postThemeUpdate(this._resolveLanguageId(), theme);
         });
 
         // 监听编辑器配置变化
         vscode.workspace.onDidChangeConfiguration(e => {
             if (e.affectsConfiguration('editor')) {
                 const updatedConfig = this._getVSCodeEditorConfiguration();
-                this.postMessageToWebview({
-                        type: 'updateEditorConfiguration',
-                        configuration: updatedConfig
-                    });
+                // 语义/TextMate 配色的用户覆盖变了：重新下发配色并重建 Monaco 主题，无需重新加载窗口。
+                if (e.affectsConfiguration('editor.semanticTokenColorCustomizations') ||
+                    e.affectsConfiguration('editor.tokenColorCustomizations')) {
+                    this.postThemeUpdate(this._resolveLanguageId());
+                }
                 // 指令高亮（#include 等）的配色/字重，或括号对着色开关变化时，同步最新 contextEditorCfg，
                 // 使 webview 内的对应样式与 VSCode 保持一致。
                 if (e.affectsConfiguration('editor.tokenColorCustomizations') ||
@@ -565,6 +564,19 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
         this.updateTitle();
     }
 
+    // 下发主题与配色：主题名、语义规则、选择器样式（均随语言变）、TextMate 规则，webview 据此重建 Monaco 主题。
+    // 主题切换、语言切换、editor.semanticTokenColorCustomizations / tokenColorCustomizations 变化共用。
+    private postThemeUpdate(languageId: string | undefined, theme?: vscode.ColorTheme) {
+        this.postMessageToWebview({
+            type: 'updateTheme',
+            theme: this._getVSCodeTheme(theme),
+            themeSemanticRules: resolveSemanticRules(languageId),
+            themeSemanticSelectorStyles: resolveSemanticSelectorStyles(languageId),
+            // 方案 B：同步刷新「全部 textmate scope → 颜色」，使基础语法层实时跟随
+            themeTextmateRules: this._isTextmateEnabled() ? resolveRawTokenColors() : undefined
+        });
+    }
+
     // 获取 VS Code 主题对应的 Monaco 主题
     private _getVSCodeTheme(theme?: vscode.ColorTheme): string {
         if (!theme) {
@@ -804,6 +816,7 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
             contextEditorCfg: any;
             customThemeRules?: any[];
             themeSemanticRules?: any[];
+            themeSemanticSelectorStyles?: SemanticSelectorStyles;
             themeTextmateRules?: any[];
         } = {
             theme: currentTheme,
@@ -877,6 +890,7 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
         const languageId = this._resolveLanguageId();
         this._semanticRulesLanguageId = languageId;
         config.themeSemanticRules = resolveSemanticRules(languageId);
+        config.themeSemanticSelectorStyles = resolveSemanticSelectorStyles(languageId);
 
         // 方案 B：启用真实 TextMate 语法时，下发主题全部 tokenColors（scope → 颜色），供基础语法层着色。
         if (this._isTextmateEnabled()) {
@@ -1661,7 +1675,7 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
      * - 带 documentVersion 版本校验，等待期间文档若已变/切走则丢弃结果（对齐 getVersionId 过期丢弃）；
      * - 记录请求耗时更新滑动平均，驱动自适应 debounce。
      */
-    private scheduleSemanticUpdate(uri: vscode.Uri, documentVersion: number) {
+    private scheduleSemanticUpdate(uri: vscode.Uri, documentVersion: number, attempt = 0) {
         // 取消上一轮（定时器 + 进行中的请求）
         if (this._semanticTimer) {
             clearTimeout(this._semanticTimer);
@@ -1669,12 +1683,15 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
         }
         this._semanticCts?.cancel();
 
-        const delay = this.currentSemanticDelay();
+        const delay = attempt === 0
+            ? this.currentSemanticDelay()
+            : ContextWindowProvider.SEMANTIC_RETRY_DELAYS[attempt - 1];
         this._semanticTimer = setTimeout(async () => {
             this._semanticTimer = null;
             const cts = new vscode.CancellationTokenSource();
             this._semanticCts = cts;
             const start = Date.now();
+            const name = uri.fsPath.split(/[\\/]/).pop();
             try {
                 const semantic = await this._renderer.fetchSemanticForUri(uri);
 
@@ -1686,11 +1703,29 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
                 }
 
                 if (cts.token.isCancellationRequested) {
+                    debugLog('semantic', `${name} v${documentVersion} attempt=${attempt}: cancelled`);
                     return;
                 }
                 // 版本校验：等待期间文档可能被编辑或已切换到别的文件
                 const nowVersion = await this._renderer.getDocumentVersion(uri);
                 if (nowVersion !== documentVersion) {
+                    debugLog('semantic', `${name} v${documentVersion} attempt=${attempt}: dropped, document is now v${nowVersion}`);
+                    return;
+                }
+
+                // 取不到：语言服务可能还没就绪（窗口刚重载时 rust-analyzer 等晚于面板）。
+                // 主编辑器靠 provider 的变更事件刷新，扩展 API 拿不到这个事件，只能隔一阵再取。
+                const retryable = attempt < ContextWindowProvider.SEMANTIC_RETRY_DELAYS.length
+                    && !semantic && await this._renderer.expectsSemantic(uri);
+                const nextDelay = retryable ? ContextWindowProvider.SEMANTIC_RETRY_DELAYS[attempt] : 0;
+                debugLog('semantic', `${name} v${documentVersion} attempt=${attempt} (${elapsed}ms): `
+                    + (semantic
+                        ? `tokens=${semantic.data.length / 5}`
+                        : retryable
+                            ? `no tokens, retry in ${nextDelay}ms`
+                            : `no tokens, giving up (${attempt} retries)`));
+                if (retryable) {
+                    this.scheduleSemanticUpdate(uri, documentVersion, attempt + 1);
                     return;
                 }
 
@@ -1700,8 +1735,10 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
                     documentVersion,
                     semantic: semantic ?? null
                 });
-            } catch {
-                // 静默：取不到 semantic 时前端保持 TextMate 着色
+            } catch (e) {
+                // 异常时前端保持 TextMate 着色
+                debugLog('semantic', `${name} v${documentVersion} attempt=${attempt} failed: `
+                    + (e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e)));
             }
         }, delay);
     }
@@ -2387,12 +2424,7 @@ export class ContextWindowProvider implements vscode.WebviewViewProvider, vscode
             this._lastContent = contentInfo;
             if (contentInfo.languageId && contentInfo.languageId !== prevLang) {
                 this._semanticRulesLanguageId = contentInfo.languageId;
-                this.postMessageToWebview({
-                    type: 'updateTheme',
-                    theme: this._getVSCodeTheme(),
-                    themeSemanticRules: resolveSemanticRules(contentInfo.languageId),
-                    themeTextmateRules: this._isTextmateEnabled() ? resolveRawTokenColors() : undefined
-                });
+                this.postThemeUpdate(contentInfo.languageId);
             }
 
             // 先发送元数据（不包含 body），body 由前端按需 requestContent 拉取

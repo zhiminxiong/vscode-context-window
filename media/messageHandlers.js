@@ -81,6 +81,15 @@ export function createMessageHandlers(ctx) {
                 cachedHere.timestamp = Date.now();
             }
             state.contentVersion = requestVersion;
+            // 之前没取到语义 token（语言服务当时还没就绪）：这次点击顺带再要一次，
+            // 否则只要这份正文还在显示，就一直是纯 TextMate 着色。
+            if (!cachedHere || !cachedHere.semantic || !Array.isArray(cachedHere.semantic.data)) {
+                vscode.postMessage({
+                    type: 'requestSemantic',
+                    uri: state.uri,
+                    documentVersion: requestVersion
+                });
+            }
             updateEditorContent(state.content, {
                 newUri: message.uri,
                 languageId: message.languageId,

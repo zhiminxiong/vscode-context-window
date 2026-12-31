@@ -4,6 +4,19 @@ All notable changes to the "context-window" extension will be documented in this
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [Unreleased]
+
+#### Added
+
+- Mutable symbols in Rust are underlined in the Context Window, as in the main editor (rust-analyzer’s `*.mutable`). An `underline` set in `editor.semanticTokenColorCustomizations` is followed too, for example `"*.mutable:rust": { "underline": false }` turns it off.
+- Token types defined by a language extension, such as rust-analyzer’s `selfKeyword`, take their color, bold and italic from the same rules as the main editor. `self` in `&mut self` is bold when `*.declaration` is.
+- The Token Style dialog shows **Underline** (read-only) for tokens that are underlined by VS Code settings or the language extension. It is not saved with the dialog’s other settings.
+
+#### Fixed
+
+- Changing `editor.semanticTokenColorCustomizations` or `editor.tokenColorCustomizations` updates the Context Window colors right away, without reloading the window.
+- Semantic highlighting (bold declarations, the Rust `mutable` underline) appears even when the language server starts after the Context Window. If no semantic tokens are available yet, the extension retries for about a minute (1, 2, 4, 8, 15 and 30 seconds apart), and clicking a symbol in the same file asks for them again. Previously there was no retry, so the Context Window could stay on plain TextMate colors after a window reload.
+
 ## [1.1.6] 2026.11.26
 
 #### Changed

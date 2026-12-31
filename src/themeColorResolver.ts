@@ -603,6 +603,117 @@ export function resolveRawTokenColors(): SemanticRule[] | undefined {
     }
 }
 
+// 语义 token 的选择器规则（含修饰符、语言、superType），由前端按 VSCode 的打分逐 token 匹配
+// （匹配逻辑见 media/semanticSelector.js）。
+// 扩展可自定义类型（rust-analyzer 的 selfKeyword、arithmetic 等，靠 superType 继承 keyword/operator），
+// 也可用 "*.修饰符" 给任意类型叠加样式（*.mutable → markup.underline）。这些不在 SEMANTIC_TO_SCOPES 里，
+// 按类型展开的 SemanticRule 覆盖不到，故单独下发。
+export interface SemanticSelectorRule extends StyleBits {
+    type: string;
+    modifiers: string[];
+    language?: string;
+}
+
+export interface SemanticSelectorStyles {
+    // 主题与用户的语义规则。显式定义过的属性，默认值不能再覆盖
+    explicit: SemanticSelectorRule[];
+    // 内置与扩展 semanticTokenScopes 的探测 scope，经主题 tokenColors 解析出的样式（只含当前语言）
+    defaults: SemanticSelectorRule[];
+    // token 类型的父类型：写给 keyword 的规则也作用于 selfKeyword
+    superTypes: Record<string, string>;
+}
+
+// VSCode 内置的 superType 只有这一项（见其 tokenClassificationRegistry）。
+const BUILTIN_SUPER_TYPES: Record<string, string> = { member: 'method' };
+
+// 扩展声明的 superType。VSCode 的 token 类型注册表是全局的，同名类型后注册的覆盖先注册的，这里一致。
+function readExtensionSuperTypes(): Record<string, string> {
+    const out: Record<string, string> = { ...BUILTIN_SUPER_TYPES };
+    for (const ext of vscode.extensions.all) {
+        const list = ext.packageJSON?.contributes?.semanticTokenTypes;
+        if (!Array.isArray(list)) { continue; }
+        for (const t of list) {
+            if (typeof t?.id !== 'string') { continue; }
+            if (typeof t.superType === 'string') { out[t.id] = t.superType; } else { delete out[t.id]; }
+        }
+    }
+    return out;
+}
+
+// 解析结果要遍历所有扩展清单并读主题文件，而 _getVSCodeEditorConfiguration 每次取配置都会调用。
+// 按「主题 + 两个用户设置 + 已装扩展 + 语言」缓存；键里任何一项变了就重算。
+const SELECTOR_CACHE_LIMIT = 16;
+const selectorStylesCache = new Map<string, SemanticSelectorStyles | undefined>();
+
+function selectorStylesCacheKey(languageId: string | undefined): string {
+    const editorCfg = vscode.workspace.getConfiguration('editor');
+    return JSON.stringify([
+        vscode.workspace.getConfiguration('workbench').get('colorTheme') ?? null,
+        editorCfg.get('semanticTokenColorCustomizations') ?? null,
+        editorCfg.get('tokenColorCustomizations') ?? null,
+        // 用各扩展的安装路径（含版本号）而不是数量：卸载一个再装一个数量不变，内容却变了。
+        vscode.extensions.all.map(e => e.extensionPath),
+        languageId ?? null,
+    ]);
+}
+
+export function resolveSemanticSelectorStyles(languageId?: string): SemanticSelectorStyles | undefined {
+    try {
+        const key = selectorStylesCacheKey(languageId);
+        if (selectorStylesCache.has(key)) { return selectorStylesCache.get(key); }
+        const value = computeSemanticSelectorStyles(languageId);
+        if (selectorStylesCache.size >= SELECTOR_CACHE_LIMIT) { selectorStylesCache.clear(); }
+        selectorStylesCache.set(key, value);
+        return value;
+    } catch {
+        return undefined;
+    }
+}
+
+function computeSemanticSelectorStyles(languageId: string | undefined): SemanticSelectorStyles | undefined {
+    const themeFile = findThemePath();
+    if (!themeFile) { return undefined; }
+    const base = loadThemeJson(themeFile);
+    const themeLabel = vscode.workspace.getConfiguration('workbench').get<string>('colorTheme');
+    const tokenColors = base.tokenColors.concat(readUserTokenColors(themeLabel));
+
+    const push = (out: SemanticSelectorRule[], selector: string, value: any, language?: string) => {
+        const { foreground, ...bits } = parseStyleContribution(value);
+        const fg = normalizeColor(foreground);
+        if (!fg && !Object.keys(bits).length) { return; }
+        const [type, ...modifiers] = selector.split('.');
+        out.push({ type, modifiers, ...(language ? { language } : {}), ...(fg ? { foreground: fg } : {}), ...bits });
+    };
+
+    const explicit: SemanticSelectorRule[] = [];
+    for (const src of [base.semanticTokenColors, readUserSemanticRules(themeLabel)]) {
+        for (const rawSelector of Object.keys(src)) {
+            if (rawSelector === 'enabled') { continue; }
+            const [selector, language] = rawSelector.split(':');
+            push(explicit, selector, src[rawSelector], language);
+        }
+    }
+
+    // 默认样式只解析当前语言：没有语言时只取与语言无关的探测，不能把其它语言的
+    // support.variable.js 等混进来（colorCandidateScopes 的注释同理）。
+    const extensionProbes = readExtensionProbeScopes()
+        .filter(p => (languageId ? (!p.language || p.language === languageId) : !p.language));
+    const selectors = new Set<string>([
+        ...Object.keys(SEMANTIC_TO_SCOPES),
+        ...Object.keys(SCOPES_TO_PROBE),
+        ...extensionProbes.map(p => p.selector),
+    ]);
+    // 每个选择器与真实 token 同一套取色：候选 scope（含当前语言后缀）一起，取主题里匹配最长的那条，
+    // 与 resolveSemanticRules 一致，而不是只看第一个有样式的候选。
+    const defaults: SemanticSelectorRule[] = [];
+    for (const selector of selectors) {
+        const style = styleFromTokenColors(tokenColors, colorCandidateScopes(selector, extensionProbes, languageId));
+        if (style) { push(defaults, selector, style); }
+    }
+
+    return { explicit, defaults, superTypes: readExtensionSuperTypes() };
+}
+
 function resolveSemanticRulesInner(languageId?: string): SemanticRule[] | undefined {
     const themeFile = findThemePath();
     if (!themeFile) { return undefined; }
@@ -741,6 +852,10 @@ function collectModifierCombos(...sources: Record<string, any>[]): Map<string, S
             const sType = parts[0];
             const sMods = parts.slice(1);
             if (!sMods.length) { continue; }
+            // 只定义下划线的选择器（如 *.mutable: { underline: false }）由 resolveSemanticSelectorStyles 处理。
+            // 若在此生成组合，会与 *.declaration 等同分并盖掉后者的加粗/颜色。
+            const defined = Object.keys(parseStyleContribution(src[rawSelector]));
+            if (defined.length === 1 && defined[0] === 'underline') { continue; }
             const combo = sortModifiers(sMods).join('.');
             if (!perType.has(sType)) { perType.set(sType, new Set<string>()); }
             perType.get(sType)!.add(combo);

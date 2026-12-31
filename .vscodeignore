@@ -5,6 +5,8 @@ package-json.lock
 tsconfig.json
 webpack.config.js
 scripts
+test
+vitest.config.mts
 
 **/*.ts
 **/*.map

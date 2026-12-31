@@ -1276,6 +1276,9 @@ const fileContentCache = new Map();  // uri -> { version, content, metadata }
                                         if (Array.isArray(message.themeSemanticRules)) {
                                             window.vsCodeEditorConfiguration.themeSemanticRules = message.themeSemanticRules;
                                         }
+                                        if (message.themeSemanticSelectorStyles) {
+                                            window.vsCodeEditorConfiguration.themeSemanticSelectorStyles = message.themeSemanticSelectorStyles;
+                                        }
                                         // 方案 B：同步刷新「全部 textmate scope → 颜色」，并更新前端 scope 集合
                                         if (Array.isArray(message.themeTextmateRules)) {
                                             window.vsCodeEditorConfiguration.themeTextmateRules = message.themeTextmateRules;

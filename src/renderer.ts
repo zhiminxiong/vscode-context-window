@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { debugLog } from './log';
 
 // 后端透传给前端的语义 token 负载。
 // legend：tokenTypes / tokenModifiers 索引表（由语言服务器提供，按语言而定）。
@@ -43,13 +44,9 @@ interface FileCacheEntry {
     languageId: string;
     documentVersion: number;  // 添加：文档版本号
     fileStamp?: FileStamp | null;
-    // 与内容同版本缓存的语义 token，三态语义（不要退化成只用 null）：
-    //   undefined = 从未索取过（命中缓存时按需补取并回填）
-    //   null      = 索取过且确认为空（不必重复请求语言服务器）
-    //   Payload   = 索取过且有数据
+    // 与内容同版本缓存的语义 token。只缓存取到的数据：取不到（语言服务未就绪）不记，下次再取。
     semantic?: SemanticPayload | null;
-    // 仅 legend 的缓存（比 data 便宜很多、稳定）：命中时可直接随内容下发，避免每次重取。
-    //   undefined = 未取过；null = 取过为空；SemanticLegend = 取到
+    // 仅 legend 的缓存（比 data 便宜很多、稳定）：命中时可直接随内容下发，避免每次重取。同样只缓存取到的。
     legend?: SemanticLegend | null;
 }
 
@@ -153,6 +150,22 @@ export class Renderer {
         return val !== false;
     }
 
+    // 仅在非默认 tokenizer 模式（useDefaultTokenizer 关闭）下才向语言服务器索取语义 token：
+    // 此时基础语法层由真实 TextMate 接管、语义层叠加其上。默认模式纯用 Monaco 内置 tokenizer，无需多一次较贵的语义请求。
+    // 同时尊重 VSCode 的 editor.semanticHighlighting.enabled（含按语言覆盖，如 "[csharp]": {...}）：
+    // 某语言显式关闭语义高亮时，与主编辑器一致——完全不取、不下发语义 token，纯靠 TextMate 着色。
+    private wantsSemantic(doc: vscode.TextDocument): boolean {
+        return !vscode.workspace
+            .getConfiguration('contextView.contextWindow')
+            .get<boolean>('useDefaultTokenizer', true)
+            && this.isSemanticHighlightingEnabled(doc);
+    }
+
+    /** 这份文档此刻是否应该有语义 token（取不到时值得重试）。 */
+    public async expectsSemantic(uri: vscode.Uri): Promise<boolean> {
+        return this.wantsSemantic(await this.acquireDocument(uri));
+    }
+
     public async renderUriRange(uri: vscode.Uri, range: vscode.Range): Promise<FileContentInfo> {
         return this.getFileContents(uri, range, 'plaintext');
     }
@@ -228,14 +241,8 @@ export class Renderer {
         const currentVersion = doc.version;
         const prevStamp = this._fileCache.get(cacheKey)?.fileStamp ?? this._fileStamps.get(cacheKey);
         const diskChanged = !!(diskStamp && prevStamp && !stampsEqual(prevStamp, diskStamp));
-        // 仅在非默认 tokenizer 模式（useDefaultTokenizer 关闭）下才向语言服务器索取语义 token：
-        // 此时基础语法层由真实 TextMate 接管、语义层叠加其上。默认模式纯用 Monaco 内置 tokenizer，无需多一次较贵的语义请求。
-        // 同时尊重 VSCode 的 editor.semanticHighlighting.enabled（含按语言覆盖，如 "[csharp]": {...}）：
-        // 某语言显式关闭语义高亮时，与主编辑器一致——完全不取、不下发语义 token，纯靠 TextMate 着色。
-        const needSemantic = !vscode.workspace
-            .getConfiguration('contextView.contextWindow')
-            .get<boolean>('useDefaultTokenizer', true)
-            && this.isSemanticHighlightingEnabled(doc);
+        // 语义 token 的取舍见 wantsSemantic。
+        const needSemantic = this.wantsSemantic(doc);
 
         const fileExtension = uri.fsPath.toLowerCase().split('.').pop();
         const finalLanguageId = fileExtension === 'inc' ? 'cpp' : (doc.languageId || fallbackLanguageId || 'plaintext');
@@ -254,7 +261,7 @@ export class Renderer {
                     documentVersion: currentVersion,
                     fileStamp: diskStamp,
                     semantic,
-                    legend
+                    legend: legend ?? undefined
                 });
             }
             return {
@@ -283,9 +290,12 @@ export class Renderer {
             // 对齐 VSCode：内容加载阶段不阻塞取整篇 data，只取（或复用）legend 随内容下发；
             // data 交由上层 scheduleSemanticUpdate 异步补取，避免拖慢首屏内容返回。
             let legend = cached.legend;
-            if (needSemantic && legend === undefined) {
+            if (needSemantic && !legend) {
                 legend = await this.getLegendTokens(doc);
-                cached.legend = legend;
+                // null 可能只是语言服务还没起来（刚重载窗口），不缓存，下次再问
+                if (legend) {
+                    cached.legend = legend;
+                }
             }
             return {
                 content: cached.content,
@@ -318,7 +328,7 @@ export class Renderer {
                 documentVersion: currentVersion,
                 fileStamp: diskStamp ?? null,
                 semantic,
-                legend
+                legend: legend ?? undefined
             });
         }
 
@@ -351,7 +361,8 @@ export class Renderer {
                 tokenTypes: Array.from(legend.tokenTypes),
                 tokenModifiers: Array.from(legend.tokenModifiers || [])
             };
-        } catch {
+        } catch (e) {
+            debugLog('semantic', `legend request failed: ${doc.uri.toString()}: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
             return null;
         }
     }
@@ -363,18 +374,15 @@ export class Renderer {
      */
     public async fetchSemanticForUri(uri: vscode.Uri): Promise<SemanticPayload | null> {
         const doc = await this.acquireDocument(uri);
-        const needSemantic = !vscode.workspace
-            .getConfiguration('contextView.contextWindow')
-            .get<boolean>('useDefaultTokenizer', true)
-            && this.isSemanticHighlightingEnabled(doc);
-        if (!needSemantic) {
+        if (!this.wantsSemantic(doc)) {
             return null;
         }
 
         const cacheKey = uri.toString();
         const cached = this._fileCache.get(cacheKey);
-        // 缓存里已取过整篇 data（含 null）且版本一致：直接用，避免重复请求语言服务器
-        if (cached && cached.documentVersion === doc.version && cached.semantic !== undefined) {
+        // 缓存里已有整篇 data 且版本一致：直接用，避免重复请求语言服务器。
+        // 空结果不缓存：语言服务（如 rust-analyzer）刚起来时会取不到，之后就能取到了。
+        if (cached && cached.documentVersion === doc.version && cached.semantic) {
             return cached.semantic;
         }
 
@@ -384,12 +392,10 @@ export class Renderer {
         // 前面的 cached 是await 之前的快照，可能已失效/为undefined，不能直接复用。
         // 仅当该 key 当前确实在缓存中且版本仍一致时才回填，避免写进孤儿对象或污染新版本。
         const latest = this._fileCache.get(cacheKey);
-        if (latest && latest.documentVersion === doc.version) {
+        if (semantic && latest && latest.documentVersion === doc.version) {
             latest.semantic = semantic;
             // data 里也带着权威legend，一并回填，之后命中直接复用
-            if (semantic && semantic.legend) {
-                latest.legend = semantic.legend;
-            }
+            latest.legend = semantic.legend;
         }
         return semantic;
     }
@@ -431,7 +437,8 @@ export class Renderer {
                 legend,
                 data
             };
-        } catch {
+        } catch (e) {
+            debugLog('semantic', `tokens request failed: ${doc.uri.toString()}: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
             return null;
         }
     }
